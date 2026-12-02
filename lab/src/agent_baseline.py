@@ -4,8 +4,22 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from config import LabConfig, load_config
-from memory_store import estimate_tokens
+from memory_store import PROFILE_FIELDS, estimate_tokens, extract_profile_updates
 from model_provider import build_chat_model
+
+_RECALL_KEYWORDS = (
+    "tên gì",
+    "ở đâu",
+    "nghề",
+    "đồ uống",
+    "món ăn",
+    "style",
+    "nuôi",
+    "nhắc lại",
+    "tóm tắt",
+    "mối quan tâm",
+    "là ai",
+)
 
 
 @dataclass
@@ -35,26 +49,17 @@ class BaselineAgent:
         self.langchain_agent = None
 
     def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP2: return the agent response and token accounting.
-
-        Pseudocode:
-        - If a live agent exists, call the live path.
-        - Otherwise use a deterministic offline path.
-
-        Return contract (dùng chung cho benchmark và chấm tự động):
-        - trả về `dict` có ít nhất key `"response"` (str): câu trả lời của agent
-        - có thể thêm key khác, ví dụ `"prompt_tokens"`, `"mode"`
-        """
-
-        raise NotImplementedError
+        """Return the agent response and token accounting for a single thread."""
+        del user_id  # Baseline does not share memory across threads or persist profiles.
+        return self._reply_offline(thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
-        # TODO CP2: return cumulative agent token count for one thread.
-        raise NotImplementedError
+        session = self.sessions.get(thread_id)
+        return session.token_usage if session is not None else 0
 
     def prompt_token_usage(self, thread_id: str) -> int:
-        # TODO CP2: estimate how much prompt context this baseline kept processing.
-        raise NotImplementedError
+        session = self.sessions.get(thread_id)
+        return session.prompt_tokens_processed if session is not None else 0
 
     def compaction_count(self, thread_id: str) -> int:
         # Baseline has no compact memory.
@@ -65,16 +70,40 @@ class BaselineAgent:
         return 0
 
     def _reply_offline(self, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP2: implement a simple offline behavior.
+        """Handle a turn deterministically using only messages in `thread_id`."""
+        session = self.sessions.setdefault(thread_id, SessionState())
+        session.messages.append({"role": "user", "content": message})
 
-        Suggested behavior:
-        - Store the new user message in the session
-        - Generate a short deterministic reply
-        - Update token counts
-        - Never remember facts across different thread ids
-        """
+        prompt_tokens = sum(estimate_tokens(m["content"]) for m in session.messages)
 
-        raise NotImplementedError
+        thread_facts: dict[str, str] = {}
+        for msg in session.messages:
+            if msg["role"] == "user":
+                thread_facts.update(extract_profile_updates(msg["content"]))
+
+        lower_msg = message.strip().casefold()
+        is_question = lower_msg.endswith("?") or any(kw in lower_msg for kw in _RECALL_KEYWORDS)
+
+        if is_question:
+            if thread_facts:
+                details = "; ".join(
+                    f"{PROFILE_FIELDS.get(k, k)}: {v}" for k, v in thread_facts.items()
+                )
+                response_text = f"Trong hội thoại hiện tại: {details}."
+            else:
+                response_text = "Mình chưa có thông tin đó trong hội thoại hiện tại."
+        else:
+            response_text = "Đã ghi nhận thông tin trong phiên hiện tại."
+
+        session.messages.append({"role": "assistant", "content": response_text})
+        session.prompt_tokens_processed += prompt_tokens
+        session.token_usage += estimate_tokens(message) + estimate_tokens(response_text)
+
+        return {
+            "response": response_text,
+            "prompt_tokens": prompt_tokens,
+            "mode": "offline",
+        }
 
     def _maybe_build_langchain_agent(self):
         """TUỲ CHỌN (bonus live mode) — bỏ qua được nếu chỉ làm offline.
